@@ -1,0 +1,9 @@
+cuda编程的核心：异步。cpu把任务（kernel核函数）提交到GPU上异步执行，为了不同kernel核函数的并发控制（可能有先后顺序），引入了stream和event机制。
+
+一个cuda stream就是一个kernel的执行队列，配备一个执行引擎。一个GPU可能有多个执行引擎，stream的数量可能多于执行引擎的数量
+
+stream之间可以并行被执行引擎执行
+
+一个kernel能被执行的条件是：位于cuda stream的首位并且执行引擎调度到了这个cuda stream
+
+两条stream的kernel可能有先后的依赖关系，例如位于stream1的kernel1需要等待位于stream2的kernel2完成，此时可以使用cuda event机制
