@@ -144,7 +144,7 @@ Status ObjectClientImpl::DeviceDataCreate(const std::vector<std::string> &object
 
 在`DeviceDataCreate`的入参里bufferList是空的vector，`ObjectClientImpl::MultiCreate`会向bufferList依次填充刚刚初始化的Buffer结构体，含有`ObjectBufferInfo`并且会调用Buffer::CreateBuffer方法分配真正的内存地址空间。Buffer结构体本身并不占有一段内存空间，而是ObjectBufferInfo里的指针指向这块区域.
 
-`MultiCreate` 中的 "Create" 指的是**创建共享内存 buffer（ShmUnit）**，而不是创建数据本身。它会检查key是否存在，当需要使用共享内存传输时创建共享内存buffer
+【【`MultiCreate` 中的 "Create" 指的是**创建共享内存 buffer（ShmUnit）**，而不是创建数据本身。它会检查key是否存在，当需要使用共享内存传输时创建共享内存buffer
 
 `PrepareDataSizeList`会读取`devBlobList`，然后填写dataSizeList和blobInfo
 
@@ -590,167 +590,6 @@ FftsPipelineH2DCopier::ExecuteMemcpy()
 ```
 
 
-
-## RemoteH2D实现原理
-
-### 准备工作
-
-```c++
-Status MemMmap::Initialize(uint64_t size, bool populate, bool hugepage){
-    Status rc = SetupFileMapping(size, flags, true);
-    if (rc.IsOk()) {
-        // If urma or rdma is enabled, register the memory.
-        RETURN_IF_NOT_OK(RegisterFastTransportMemory(pointer_, mmapSize_));
-        // If Remote H2D is enabled, pin and register the npu memory
-        RETURN_IF_NOT_OK(RegisterHostMemory(pointer_, mmapSize_));
-    }
-}
-
-Status RegisterHostMemory(void *segAddress, const uint64_t &segSize)
-{
-    (void)segAddress;
-    (void)segSize;
-#ifdef BUILD_HETERO
-    if (IsRemoteH2DEnabled() && FLAGS_urma_register_whole_arena && segAddress != nullptr) {
-        RETURN_IF_NOT_OK(RemoteH2DManager::Instance().RegisterHostMemory(segAddress, segSize));
-    }
-#endif
-    return Status::OK();
-}
-```
-
-最终调用`RemoteH2DManager::RegisterHostMemory`
-
-```c++
-// Pin the mmaped memory so it can be registered to NPU device.
-mlock(data, dataSize);  // 锁定物理页
-
-// Register Host Memory on all allowed devices
-for (const int32_t &devId : workerDeviceIds_) {
-    // 调用 ACL API 注册主机内存到 NPU
-    acl::AclDeviceManager::Instance()->DSP2PRegisterHostMem(
-        data, dataSize, &segmentInfo, permissions
-    );
-    
-    // 保存 segment info
-    hostSegmentMap_[devId][castedData] = hostSegment;
-}
-```
-
-
-
-
-
-### 传输实现
-
-当启用RH2D时，将Buffer分为两类：本地数据源和远程数据源
-
-```c++
-for (size_t i = 0; i < devBlobList.size(); i++) {
-    auto &buffer = existBufferList[i];
-    if (buffer == nullptr) continue;
-    
-    if (buffer->GetRemoteHostInfo() == nullptr) {
-        // 本地数据源
-        localSourceDevBlobList.emplace_back(devBlobList[i]);
-        localSourceBufferList.emplace_back(buffer);
-    } else {
-        // 远程数据源，按 rootInfo 分组
-        std::string rootInternal = buffer->GetRemoteHostInfo()->rootInfo.internal();
-        // 使用 rootInfoToIndexMapping 将相同远程源的数据分到同一组
-        remoteSourceDevBlobList[index].emplace_back(&devBlobList[i]);
-        remoteSourceBufferList[index].emplace_back(buffer);
-    }
-}
-```
-
-对于本地数据源，使用H2D内存拷贝，对于远程数据源，走`ImportSegAndReadHostMemory`函数
-
-#### 第一步：初始化P2P通信连接
-
-```c++
-// 获取远程 worker 的 rootInfo（所有 buffer 来自同一远程源，所以取第一个）
-auto &rootInfo = existBufferList[0]->GetRemoteHostInfo()->rootInfo;
-
-// 初始化 P2P 通信器（RECEIVER 角色）
-P2pKind kind = P2P_RECEIVER;
-std::shared_ptr<RemoteH2DContext> p2pComm; // 出参，会被P2PCommInitRootInfo函数赋值
-RemoteH2DManager::Instance().P2PCommInitRootInfo(
-    rootInfo.internal(), 
-    rootInfo, 
-    kind, 
-    p2pComm
-);
-
-```
-
-这一步建立了 client NPU 与远程 worker NPU 之间的 P2P 通信通道（基于 HCCL）
-
-#### 第二步：导入Remote HOST内存段并且构造传输条目
-
-```c++
-std::vector<P2pScatterEntry> entries(existBufferList.size());
-
-for (size_t i = 0; i < existBufferList.size(); i++) {
-    auto buffer = existBufferList[i];
-    auto remoteHostInfo = buffer->GetRemoteHostInfo();
-    auto &seg = remoteHostInfo->segmentInfo;      // 远程内存段信息
-    auto &hostDataInfo = remoteHostInfo->dataInfo; // 数据在段中的位置
-    auto &blobs = devBlobList[i]->blobs;          // 目标设备内存
-    
-    // 导入远程主机内存段（注册到本地 NPU）
-    RemoteH2DManager::Instance().ImportHostSegment(seg);
-    
-    // 构造 P2pScatterEntry
-    auto &entry = entries[i];
-    // 源地址：远程主机内存的虚拟地址
-    entry.ddrBuf = reinterpret_cast<void *>(
-        seg.seg_va() + seg.seg_data_offset() + hostDataInfo.offset()
-    );
-    entry.numEl = hostDataInfo.sizes_size();  // blob 数量
-    
-    // 目标地址：本地 NPU 设备内存
-    for (size_t j = 0; j < entry.numEl; j++) {
-        dstBufs[i][j] = blobs[j].pointer;  // 设备内存指针
-        counts[i][j] = blobs[j].size;      // 数据大小
-    }
-    
-    entry.dstBufs = dstBufs[i].data();
-    entry.counts = counts[i].data();
-    entry.dataType = HCCL_DATA_TYPE_UINT8;
-}
-```
-
-#### 第三步：批量Scatter传输
-
-```c++
-RemoteH2DManager::Instance().ScatterBatch(
-    entries.data(), 
-    entries.size(), 
-    p2pComm
-);
-```
-
-执行实际的数据传输，从远程主机内存Scatter到本地NPU设备内存
-
-> #### RemoteH2DHostInfo 的来源
->
-> 在 client 执行 batch get 时，由 worker 端填充的。
->
-> ```c++
-> Status WorkerOcServiceGetImpl::HandleBatchSubResponse(){
->     if (IsRemoteH2DEnabled() && (subResp.data_source() == DataTransferSource::DATA_DELAY_TRANSFER)
->     && subResp.has_remote_host_segment() && subResp.has_root_info()) {
->     auto hostInfo = std::make_shared<RemoteH2DHostInfo>();
->     hostInfo->segmentInfo = std::move(subResp.remote_host_segment());
->     hostInfo->rootInfo = std::move(subResp.root_info());
->     hostInfo->dataInfo = std::move(subResp.data_info());
->     objectKV.GetObjEntry()->SetRemoteHostInfo(*objectKV.commId_, hostInfo);
-> }
-> }
-> ```
->
-> 
 
 ## GPU新接口设计
 
@@ -1368,8 +1207,6 @@ void RunMGetH2DTest(const std::shared_ptr<DsClient> &client1,
 
 接下来实现GPU版本的RH2D
 
-
-
 ## NPU RH2D
 
 Worker创建共享内存
@@ -1405,230 +1242,6 @@ for (const int32_t &devId : workerDeviceIds_) {
 }
 ```
 
-
-
-### 数据结构
-
-#### `HcclRootInfo` — 通信建连凭证
-
-```c++
-// cann_types.h:137
-const uint32_t HCCL_ROOT_INFO_BYTES = 4108;
-typedef struct HcclRootInfoDef {
-    char internal[4108];   // 4108 字节的不透明数据
-} HcclRootInfo;
-
-```
-
-HCCL 库生成的一个"连接令牌"。类似于 TCP 中的 IP:Port，但这里是 NPU P2P 通信的建连信息。
-
-1. Worker NPU 调用 `DSP2PGetRootInfo(&rootInfo)` 生成一个 rootInfo
-2. 把这个 rootInfo 通过 RPC 发给 Client
-3. 双方各自调用 `DSP2PCommInitRootInfo(&rootInfo, ...)` 建立 P2P 连接
-
-#### `P2pSegmentInfo` — 内存段注册凭证
-
-```cpp
-// p2phccl_types.h:60
-const uint32_t P2P_SEGMENT_INFO_BYTES = 48;
-typedef struct P2pSegmentInfoDef {
-    char internal[48];     // 48 字节的不透明数据
-} P2pSegmentInfo;
-```
-
-**是什么**：Worker 把主机内存注册到 NPU 后，NPU 返回的一个"内存段标识"。类似于 RDMA 中的 Memory Region Key (rkey)。
-
-**怎么用**：
-
-1. Worker 调用 `DSP2PRegisterHostMem(data, size, &segmentInfo, ...)` 注册内存，得到 segmentInfo
-2. 把 segmentInfo 发给 Client
-3. Client 调用 `DSP2PImportHostSegment(segmentInfo)` 导入这个远程内存段
-
-**为什么是不透明的**：这些是硬件驱动内部的数据，包含物理地址、RDMA key 等硬件相关信息，应用层不需要也不应该知道细节。
-
-#### `RemoteHostSegmentPb` — 远程内存段描述
-
-```protobuf
-// utils.proto:40
-message RemoteHostSegmentPb {
-  bytes  name            = 1;   // P2pSegmentInfo 的序列化（48字节）
-  uint64 seg_va          = 2;   // 内存段的虚拟地址（Worker 端）
-  uint64 seg_len         = 3;   // 内存段总长度
-  uint64 seg_data_offset = 4;   // 数据区在段内的起始偏移
-}
-```
-
-**是什么**：描述 Worker 端一块已注册的主机内存段。
-
-**为什么需要这些字段**：
-
-- `name`：就是 `P2pSegmentInfo.internal` 的序列化，Client 需要它来 Import 这个远程段
-- `seg_va`：Worker 端的虚拟地址，Client 的 NPU 需要知道从哪个地址开始读
-- `seg_len`：段总长度，用于边界检查
-- `seg_data_offset`：共享内存段里不全是数据，前面有元数据头，这个偏移指向实际数据的起始位置
-
-Worker 端填充逻辑在 [remote_h2d_manager.cpp:315-328](vscode-webview://1ipm2j07pkte3li8f606hb80gdunnndm7jtgjbt8oq88uju9r3g8/src/datasystem/common/rdma/npu/remote_h2d_manager.cpp#L315-L328)：
-
-```cpp
-Status RemoteH2DManager::FillSegmentInfo(...) {
-    auto &segInfo = accessor.entry->data[key]->segmentInfo;
-    segmentPb.set_name(string(begin(segInfo.internal), end(segInfo.internal)));  // 48字节
-    segmentPb.set_seg_va(key);              // key 就是内存地址
-    segmentPb.set_seg_len(segLen);
-    segmentPb.set_seg_data_offset(segDataOffset);
-}
-```
-
-#### `RemoteH2DRootInfoPb` — P2P 建连凭证的传输形式
-
-```protobuf
-// utils.proto:47
-message RemoteH2DRootInfoPb {
-  bytes internal = 1;   // HcclRootInfo 的序列化（4108字节）
-}
-```
-
-**是什么**：就是 `HcclRootInfo` 的 protobuf 包装，方便通过 RPC 传输。
-
-#### `RemoteH2DDataInfoPb` — 数据在段内的位置
-
-```protobuf
-// utils.proto:51
-message RemoteH2DDataInfoPb {
-  uint64          offset = 1;   // 第一个 blob 在数据区内的偏移
-  repeated uint64 sizes  = 2;   // 每个 blob 的大小
-}
-```
-
-**是什么**：一个对象可能包含多个 blob（比如 KVCache 的多个 layer），这个结构描述每个 blob 的大小。
-
-**为什么需要**：Client 端需要知道从远程内存的哪个位置读多少数据，才能正确地 scatter 到本地 NPU 的多个目标地址。
-
-Worker 端填充逻辑在 [worker_worker_oc_service_impl.cpp:414-432](vscode-webview://1ipm2j07pkte3li8f606hb80gdunnndm7jtgjbt8oq88uju9r3g8/src/datasystem/worker/object_cache/worker_worker_oc_service_impl.cpp#L414-L432)：
-
-```cpp
-// 从共享内存中读取 blob 布局信息
-uint64_t *dataPtr = reinterpret_cast<uint64_t *>(shmUnit->GetPointer() + metadataSize);
-uint64_t sz = *dataPtr;           // blob 数量
-dataPtr++;
-uint64_t firstOffset = *dataPtr;  // 第一个 blob 的偏移
-dataInfoPb->set_offset(firstOffset);
-
-for (uint64_t i = 0; i < sz; i++) {
-    uint64_t offsetX = *dataPtr;
-    dataPtr++;
-    uint64_t offsetY = *dataPtr;
-    dataInfoPb->add_sizes(offsetY - offsetX);  // 每个 blob 的大小 = 下一个偏移 - 当前偏移
-}
-```
-
-#### `RemoteH2DHostInfo` — 三合一打包
-
-```cpp
-// remote_h2d_manager.h:41
-struct RemoteH2DHostInfo {
-    RemoteHostSegmentPb segmentInfo;   // 内存段描述
-    RemoteH2DRootInfoPb rootInfo;      // 建连凭证
-    RemoteH2DDataInfoPb dataInfo;      // 数据位置
-};
-```
-
-**是什么**：把上面三个 protobuf 结构打包在一起。Client 拿到一个 `RemoteH2DHostInfo`，就拥有了从远程 Worker 读取数据所需的全部信息。
-
-**存储位置**：挂在 `ObjectInterface` 上，按 `clientCommId` 索引：
-
-```cpp
-// object_base.h:44
-using RemoteH2DHostInfoMap = tbb::concurrent_hash_map<
-    std::string,                          // key: clientCommId（每个 Client 连接的唯一标识）
-    std::shared_ptr<RemoteH2DHostInfo>    // value: 该 Client 对应的远程内存信息
->;
-```
-
-**为什么按 clientCommId 索引**：同一个对象可能被多个 Client 读取，每个 Client 有自己的 P2P 连接（不同的 rootInfo），所以需要按 Client 区分。
-
-#### `HostSegment` — Worker 端的内存段记录
-
-```cpp
-// remote_h2d_manager.h:47
-struct HostSegment {
-    std::byte *data;                    // 内存段的起始地址
-    std::uint64_t dataSize;             // 内存段大小
-    P2pSegmentInfo segmentInfo;         // NPU 注册后返回的凭证（48字节不透明数据）
-    P2pSegmentPermissions permissions;  // 读写权限
-};
-```
-
-**是什么**：Worker 端记录"我注册了哪些主机内存到 NPU"。
-
-**为什么需要**：Worker 需要在后续请求中查找已注册的内存段，把 `segmentInfo` 填入 RPC 响应发给 Client。
-
-#### `HostSegmentMap` — Worker 端的内存段索引
-
-```cpp
-// remote_h2d_manager.h:63
-using HostSegmentMap = LockMap<
-    uint64_t,                                              // key: devId（NPU 设备号）
-    std::unordered_map<uint64_t, shared_ptr<HostSegment>>  // value: 内存地址 → HostSegment
->;
-```
-
-**结构**：两层索引
-
-```
-HostSegmentMap
-├── devId=0 (NPU 0)
-│   ├── 0x7f0000000000 → HostSegment { data, size, segmentInfo, ... }
-│   └── 0x7f0010000000 → HostSegment { data, size, segmentInfo, ... }
-├── devId=1 (NPU 1)
-│   ├── 0x7f0000000000 → HostSegment { ... }  // 同一块内存，注册到不同 NPU
-│   └── 0x7f0010000000 → HostSegment { ... }
-...
-```
-
-**为什么是两层**：同一块主机内存会被注册到 Worker 上的**每个 NPU**（见 `RegisterHostMemory` 中的 `for (const int32_t &devId : workerDeviceIds_)` 循环）。不同 NPU 注册同一块内存会得到不同的 `P2pSegmentInfo`，所以需要按 devId 分开存。
-
-#### `RemoteSegmentMap` — Client 端的已导入段记录
-
-```cpp
-// remote_h2d_manager.h:64
-using RemoteSegmentMap = LockMap<
-    std::string,                    // key: segmentInfo 的序列化（name 字段）
-    std::shared_ptr<HostSegment>    // value: 导入记录（实际 data 为 nullptr，仅做去重）
->;
-```
-
-**是什么**：Client 端记录"我已经导入了哪些远程内存段"，避免重复导入。
-
-#### `RemoteH2DContext` — P2P 连接上下文
-
-```cpp
-// remote_h2d_manager.h:66
-struct RemoteH2DContext {
-    P2PComm p2pComm = nullptr;                    // HCCL P2P 通信句柄
-    HcclRootInfo rootInfo;                         // 建连凭证
-    std::atomic<InitState> initialized;            // 连接状态
-    WaitPost waitPost;                             // 等待连接建立完成
-    std::shared_ptr<aclrtStream> stream{ nullptr }; // NPU 执行流
-    std::mutex mutex;                              // 线程安全
-    int32_t devId;                                 // 使用的 NPU 设备号
-};
-```
-
-**是什么**：一个 P2P 连接的完整上下文。Worker 端和 Client 端各自维护一个。
-
-**为什么需要 `waitPost`**：P2P 建连是异步的（Worker 端在线程池中执行），ScatterBatch 前需要等连接建立完成。
-
-#### `CommunicatorMap` — P2P 连接索引
-
-```cpp
-// remote_h2d_manager.h:79
-using CommunicatorMap = LockMap<
-    std::string,                          // key: Worker 端用 clientCommId，Client 端用 rootInfo 序列化
-    std::shared_ptr<RemoteH2DContext>      // value: 连接上下文
->;
-```
-
 ### 整体关系图
 
 ![remote_h2d_data_transfer](assets/remote_h2d_data_transfer.png)
@@ -1644,7 +1257,33 @@ using CommunicatorMap = LockMap<
 3. **数据位置需要精确描述**：一个对象在共享内存中的布局（多个 blob 的偏移和大小）需要告诉 Client，Client 才能正确地 scatter 到 NPU 上的多个目标地址。这就是 `RemoteH2DDataInfoPb` 的作用。
 4. **需要缓存和去重**：连接和内存段注册都是昂贵操作，所以用 `CommunicatorMap`、`HostSegmentMap`、`RemoteSegmentMap` 做缓存，避免重复建连和重复注册/导入。
 
+### GPU设计方案
 
+```c++
+struct RemoteH2DContext {
+    ~RemoteH2DContext();
+
+    P2PComm p2pComm = nullptr;
+    HcclRootInfo rootInfo;
+    enum InitState : uint32_t { UNINITIALIZED = 0, INITIALIZING, INITIALIZED };
+    std::atomic<InitState> initialized = InitState::UNINITIALIZED;
+    WaitPost waitPost;
+    std::shared_ptr<aclrtStream> stream{ nullptr };
+    std::mutex mutex;
+    int32_t devId;
+};
+
+typedef struct P2pSegmentInfoDef {
+    char internal[P2P_SEGMENT_INFO_BYTES];
+} P2pSegmentInfo;
+
+/**
+ * @brief handle to HCCL communicator
+ */
+typedef void *P2PComm;
+```
+
+目前的RemoteH2DContext等等直接依赖NPU类型
 
 
 
