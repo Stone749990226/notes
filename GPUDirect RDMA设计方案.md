@@ -579,8 +579,6 @@ HcclResult P2PCommInitRootInfo(const HcclRootInfo *rootInfo, P2pKind kind,
 
 
 
-GPU 等价：创建 `ibv_qp`、交换 QP 信息、modify QP 到 RTS 状态、分配中间缓冲区并注册 MR。
-
 在 third_party/P2P-Transfer/include/communicator/CommChannel.h路径下的`ReceiveChannel`/`SendChannel` 这层接口下面重新实现一套：
 
 ```c++
@@ -605,8 +603,6 @@ class ReceiveChannel {
 | 设备内存拷贝 | FFTS (SDMA 批量提交)          | `cudaMemcpyAsync`                       |
 | QP 管理      | `ra_qp_create_with_attrs()`   | `ibv_create_qp()` + `rdma_cm`           |
 
-
-
 ### 3. `P2PRegisterHostMem` — 注册本地主机内存
 
 ```cpp
@@ -617,8 +613,6 @@ HcclResult P2PRegisterHostMem(void *hostBuf, uint64_t size,
 
 Worker 启动时调用，把共享内存注册到 RDMA 子系统。返回 48 字节的 `segmentInfo`（包含 rkey、设备映射地址等）。
 
-GPU 等价：`cudaHostRegister()` 锁页 + `ibv_reg_mr()` 注册到 RDMA PD，拿到 rkey。
-
 ### 4. `P2PImportHostSegment` — 导入远程内存段
 
 ```cpp
@@ -626,8 +620,6 @@ HcclResult P2PImportHostSegment(P2pSegmentInfo segmentInfo);
 ```
 
 Client 侧调用，把 Worker 传来的 `segmentInfo` 注册到本地 RDMA 子系统，使本地 QP 能寻址远程内存。
-
-GPU 等价：把远程的 rkey + remote_addr 存到本地的映射表中（标准 verbs 不需要显式 import，只要有 rkey 就能直接 RDMA READ）。
 
 ### 5. `P2PScatterBatchFromRemoteHostMem` — 执行数据传输
 
@@ -637,9 +629,7 @@ HcclResult P2PScatterBatchFromRemoteHostMem(P2pScatterEntry *entries,
                                              P2PComm comm, aclrtStream stream);
 ```
 
-Client 侧调用，批量执行 RDMA READ + D2D scatter。这是整个链路中最核心、最复杂的一个。
-
-GPU 等价：循环执行 `ibv_post_send(IBV_WR_RDMA_READ)` 读到 GPU 中间缓冲区，然后 `cudaMemcpyAsync(D2D)` scatter 到最终地址。
+Client 侧调用，批量执行 RDMA READ + D2D scatter。这是整个链路中最核心、最复杂的一个。NPU使用了FFTS进行优化
 
 ### 6. `P2PCommDestroy` — 销毁连接
 
@@ -647,11 +637,7 @@ GPU 等价：循环执行 `ibv_post_send(IBV_WR_RDMA_READ)` 读到 GPU 中间缓
 HcclResult P2PCommDestroy(P2PComm comm);
 ```
 
-清理资源。GPU 等价：`ibv_destroy_qp()` + `ibv_dereg_mr()` + `ibv_dealloc_pd()` + 释放缓冲区。
 
-
-
-**疑问：上述GPU的举例都是通过libibverbs API，需要从头重新写，UCX 提供了更高层次的抽象，而且项目里有UCX的一些代码，我们是采用libibverbs实现还是UCX实现？ai推荐是使用UCX。可能需要着重学习一下再考虑具体怎么实现**
 
 
 
